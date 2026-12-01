@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+/// #experimental SMTChecker
+pragma experimental SMTChecker;
+
 import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 
 contract LoyaltyPoint is ERC721 {
@@ -72,6 +75,9 @@ contract LoyaltyPoint is ERC721 {
     mapping(address => Customer) public customers;
     mapping(string => address) public customerById;
     mapping(address => bool) public merchants;
+    
+    // Total seluruh poin yang sedang dimiliki customer
+    uint256 public totalPointSupply;
 
     // Array wallet diperlukan agar daftar customer dapat dibaca oleh aplikasi.
     address[] private customerWallets;
@@ -202,7 +208,13 @@ contract LoyaltyPoint is ERC721 {
         require(wallet != address(0), "Customer tidak ditemukan");
 
         customers[wallet].saldo += txn.poin;
+        totalPointSupply += txn.poin;
+
         txn.status = Status.EARNED;
+
+        // Invariansi: saldo customer tidak boleh melebihi
+        // total poin yang beredar
+        assert(customers[wallet].saldo <= totalPointSupply);
 
         emit TransactionApproved(txId);
     }
@@ -240,6 +252,11 @@ contract LoyaltyPoint is ERC721 {
 
         // Kurangi saldo sebelum mencatat reward
         customers[wallet].saldo -= poin;
+        totalPointSupply -= poin;
+
+        // Invariansi: saldo customer tidak boleh melebihi
+        // total poin yang beredar
+        assert(customers[wallet].saldo <= totalPointSupply);
 
         txId = _recordRedeem(customerId, poin, reward);
         tokenId = _mintReward(wallet, customerId, txId, poin, reward);
@@ -262,6 +279,11 @@ contract LoyaltyPoint is ERC721 {
         require(customers[wallet].saldo >= item.hargaPoin, "Saldo poin tidak cukup");
 
         customers[wallet].saldo -= item.hargaPoin;
+        totalPointSupply -= item.hargaPoin;
+
+        // Invariansi: saldo customer tidak boleh melebihi
+        // total poin yang beredar
+        assert(customers[wallet].saldo <= totalPointSupply);
         txId = _recordRedeem(customerId, item.hargaPoin, item.nama);
         tokenId = _mintReward(wallet, customerId, txId, item.hargaPoin, item.nama);
 
