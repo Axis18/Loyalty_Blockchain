@@ -9,7 +9,9 @@ import streamlit.components.v2 as components
 from web3 import Web3
 from web3.exceptions import ContractLogicError
 from web3.logs import DISCARD
+from dotenv import load_dotenv
 
+load_dotenv()
 # =========================================================
 # KONFIGURASI
 # =========================================================
