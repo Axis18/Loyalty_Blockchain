@@ -9,6 +9,8 @@ import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 contract LoyaltyPoint is ERC721 {
     address public admin;
 
+    uint256 public constant MAX_POIN_PER_TX = 10000;
+    uint256 public constant MAX_PAGE_SIZE = 50;
     // CONSTRUCTOR <>
 
     constructor()
@@ -23,7 +25,8 @@ contract LoyaltyPoint is ERC721 {
         PENDING,
         EARNED,
         REDEEMED,
-        REJECTED
+        REJECTED,
+        REDEEM_PENDING
     }
 
     // DATA <>
@@ -90,6 +93,7 @@ contract LoyaltyPoint is ERC721 {
 
     Transaction[] private transactions;
     mapping(string => uint256[]) private customerHistory;
+    mapping(uint256 => uint256) public pendingRewardId;
 
     uint256 public nextTransactionId;
 
@@ -110,6 +114,8 @@ contract LoyaltyPoint is ERC721 {
     event RewardMinted(uint256 indexed tokenId, address indexed owner, string reward);
     event RewardAdded(uint256 indexed rewardId, string nama, uint256 hargaPoin);
     event RewardUpdated(uint256 indexed rewardId, uint256 hargaPoin, bool aktif);
+    event RedeemRequested(uint256 indexed transactionId, string customerId, uint256 indexed rewardId, uint256 poin, address indexed merchant
+);
 
     // MODIFIER <>
 
@@ -170,6 +176,7 @@ contract LoyaltyPoint is ERC721 {
         uint256 poin
     ) external onlyMerchant returns (uint256) {
         require(poin > 0, "Poin harus lebih dari 0");
+        require(poin <= MAX_POIN_PER_TX, "Poin melebihi batas maksimum");
 
         address wallet = customerById[customerId];
         require(wallet != address(0), "Customer tidak ditemukan");
@@ -238,57 +245,134 @@ contract LoyaltyPoint is ERC721 {
     // 6. MERCHANT MENUKAR POIN CUSTOMER + MINT NFT <>
     // Poin bisa ditukar di merchant mana pun (saldo berlaku lintas merchant)
 
-    function redeemPoint(
-        string memory customerId,
-        uint256 poin,
-        string memory reward
-    ) external onlyMerchant returns (uint256 txId, uint256 tokenId) {
-        address wallet = customerById[customerId];
-
-        require(wallet != address(0), "Customer tidak ditemukan");
-        require(poin > 0, "Poin harus lebih dari 0");
-        require(customers[wallet].saldo >= poin, "Saldo poin tidak cukup");
-        require(bytes(reward).length > 0, "Reward kosong");
-
-        // Kurangi saldo sebelum mencatat reward
-        customers[wallet].saldo -= poin;
-        totalPointSupply -= poin;
-
-        // Invariansi: saldo customer tidak boleh melebihi
-        // total poin yang beredar
-        assert(customers[wallet].saldo <= totalPointSupply);
-
-        txId = _recordRedeem(customerId, poin, reward);
-        tokenId = _mintReward(wallet, customerId, txId, poin, reward);
-
-        emit PointRedeemed(txId, customerId, poin, msg.sender);
-        emit RewardMinted(tokenId, wallet, reward);
-    }
-
     // Menukar reward berdasarkan item yang dipilih dari katalog on-chain.
+   
     function redeemCatalogReward(
         string calldata customerId,
         uint256 rewardId
-    ) external onlyMerchant returns (uint256 txId, uint256 tokenId) {
+    ) external onlyMerchant returns (uint256 txId) {
+
         address wallet = customerById[customerId];
+
         require(wallet != address(0), "Customer tidak ditemukan");
-        require(rewardId > 0 && rewardId < nextRewardId, "Reward tidak ditemukan");
+        require(
+            rewardId > 0 && rewardId < nextRewardId,
+            "Reward tidak ditemukan"
+        );
 
         RewardCatalog storage item = rewardCatalog[rewardId];
+
         require(item.aktif, "Reward tidak aktif");
-        require(customers[wallet].saldo >= item.hargaPoin, "Saldo poin tidak cukup");
+        require(
+            customers[wallet].saldo >= item.hargaPoin,
+            "Saldo poin tidak cukup"
+        );
 
-        customers[wallet].saldo -= item.hargaPoin;
-        totalPointSupply -= item.hargaPoin;
+        txId = nextTransactionId++;
 
-        // Invariansi: saldo customer tidak boleh melebihi
-        // total poin yang beredar
-        assert(customers[wallet].saldo <= totalPointSupply);
-        txId = _recordRedeem(customerId, item.hargaPoin, item.nama);
-        tokenId = _mintReward(wallet, customerId, txId, item.hargaPoin, item.nama);
+        transactions.push(Transaction({
+            id: txId,
+            customerId: customerId,
+            merchant: msg.sender,
+            poin: item.hargaPoin,
+            status: Status.REDEEM_PENDING,
+            reward: item.nama,
+            timestamp: block.timestamp
+        }));
 
-        emit PointRedeemed(txId, customerId, item.hargaPoin, msg.sender);
-        emit RewardMinted(tokenId, wallet, item.nama);
+        customerHistory[customerId].push(txId);
+        pendingRewardId[txId] = rewardId;
+
+        emit RedeemRequested(
+            txId,
+            customerId,
+            rewardId,
+            item.hargaPoin,
+            msg.sender
+        );
+    }
+
+
+    function approveRedeem(uint256 txId) external {
+
+        require(
+            txId < transactions.length,
+            "Transaksi tidak ditemukan"
+        );
+
+        Transaction storage txn = transactions[txId];
+
+        require(
+            txn.status == Status.REDEEM_PENDING,
+            "Status tidak valid"
+        );
+
+        address wallet = customerById[txn.customerId];
+
+        require(
+            wallet != address(0),
+            "Customer tidak ditemukan"
+        );
+
+        require(
+            msg.sender == wallet,
+            "Hanya customer terkait"
+        );
+
+        uint256 rewardId = pendingRewardId[txId];
+
+        require(
+            rewardId > 0,
+            "Reward tidak ditemukan"
+        );
+
+        RewardCatalog storage item = rewardCatalog[rewardId];
+
+        require(item.aktif, "Reward tidak aktif");
+
+        require(
+            item.hargaPoin == txn.poin,
+            "Harga reward berubah"
+        );
+
+        require(
+            customers[wallet].saldo >= txn.poin,
+            "Saldo poin tidak cukup"
+        );
+
+        // Kurangi saldo setelah persetujuan customer
+        customers[wallet].saldo -= txn.poin;
+        totalPointSupply -= txn.poin;
+
+        txn.status = Status.REDEEMED;
+
+        delete pendingRewardId[txId];
+
+        assert(
+            customers[wallet].saldo <= totalPointSupply
+        );
+
+        uint256 tokenId = _mintReward(
+            wallet,
+            txn.merchant,
+            txn.customerId,
+            txId,
+            txn.poin,
+            txn.reward
+        );
+
+        emit PointRedeemed(
+            txId,
+            txn.customerId,
+            txn.poin,
+            txn.merchant
+        );
+
+        emit RewardMinted(
+            tokenId,
+            wallet,
+            txn.reward
+        );
     }
 
     // Mencatat transaksi redeem
@@ -313,8 +397,9 @@ contract LoyaltyPoint is ERC721 {
     }
 
     // Mencetak NFT reward ke wallet customer
-    function _mintReward(
+        function _mintReward(
         address wallet,
+        address merchant,
         string memory customerId,
         uint256 txId,
         uint256 poin,
@@ -329,13 +414,13 @@ contract LoyaltyPoint is ERC721 {
         asset.tokenId = tokenId;
         asset.transactionId = txId;
         asset.customerId = customerId;
-        asset.merchant = msg.sender;
+        asset.merchant = merchant;
         asset.reward = reward;
         asset.poin = poin;
         asset.redeemedAt = block.timestamp;
 
         // Mint NFT ke wallet customer
-        _safeMint(wallet, tokenId);
+        _mint(wallet, tokenId);
     }
 
     // 7. ADMIN MENGELOLA KATALOG REWARD ON-CHAIN
@@ -385,13 +470,36 @@ contract LoyaltyPoint is ERC721 {
         return rewardIds.length;
     }
 
-    function getAllRewards() external view returns (RewardCatalog[] memory) {
-        RewardCatalog[] memory result = new RewardCatalog[](rewardIds.length);
-        for (uint256 i = 0; i < rewardIds.length; i++) {
-            result[i] = rewardCatalog[rewardIds[i]];
+    
+    function getRewardsPaged(
+        uint256 offset,
+        uint256 limit
+    ) external view returns (RewardCatalog[] memory) {
+
+        require(
+            limit > 0 && limit <= MAX_PAGE_SIZE,
+            "Limit halaman tidak valid"
+        );
+
+        uint256 length = rewardIds.length;
+
+        if (offset >= length) {
+            return new RewardCatalog[](0);
         }
+
+        uint256 remaining = length - offset;
+        uint256 count = limit < remaining ? limit : remaining;
+
+        RewardCatalog[] memory result =
+            new RewardCatalog[](count);
+
+        for (uint256 i = 0; i < count; i++) {
+            result[i] = rewardCatalog[rewardIds[offset + i]];
+        }
+
         return result;
     }
+
 
     // 8. MEMBACA DAFTAR CUSTOMER ON-CHAIN
 
@@ -448,23 +556,44 @@ contract LoyaltyPoint is ERC721 {
 
     // 12. MELIHAT RIWAYAT CUSTOMER <>
 
-    function getHistory(
-        string calldata customerId
+    
+    function getHistoryPaged(
+        string calldata customerId,
+        uint256 offset,
+        uint256 limit
     ) external view returns (Transaction[] memory) {
+
         require(
             customerById[customerId] != address(0),
             "Customer tidak ditemukan"
         );
 
-        uint256[] storage ids = customerHistory[customerId];
-        Transaction[] memory result = new Transaction[](ids.length);
+        require(
+            limit > 0 && limit <= MAX_PAGE_SIZE,
+            "Limit halaman tidak valid"
+        );
 
-        for (uint256 i = 0; i < ids.length; i++) {
-            result[i] = transactions[ids[i]];
+        uint256[] storage ids = customerHistory[customerId];
+
+        uint256 length = ids.length;
+
+        if (offset >= length) {
+            return new Transaction[](0);
+        }
+
+        uint256 remaining = length - offset;
+        uint256 count = limit < remaining ? limit : remaining;
+
+        Transaction[] memory result =
+            new Transaction[](count);
+
+        for (uint256 i = 0; i < count; i++) {
+            result[i] = transactions[ids[offset + i]];
         }
 
         return result;
     }
+
 
     // 13. MELIHAT PEMILIK NFT REWARD <>
 

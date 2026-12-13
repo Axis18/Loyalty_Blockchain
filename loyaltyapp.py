@@ -33,7 +33,13 @@ ARTIFACT = (
     / "LoyaltyPoint.json"
 )
 
-STATUS = ["PENDING", "EARNED", "REDEEMED", "REJECTED"]
+STATUS = [
+    "PENDING",
+    "EARNED",
+    "REDEEMED",
+    "REJECTED",
+    "REDEEM_PENDING",
+]
 
 st.set_page_config(
     page_title="Loyalty Point Blockchain",
@@ -344,9 +350,22 @@ def alasan(error):
     return teks.strip().strip("'\"") or "Transaksi ditolak kontrak"
 
 def baris_transaksi(t):
-    return {"ID":int(t[0]), "Customer":t[1], "Merchant":singkat(t[2]),
-            "Jenis":"Redeem" if t[5] else "Earn", "Poin":int(t[3]),
-            "Status":STATUS[int(t[4])], "Reward":t[5] or "-", "Waktu":waktu(t[6])}
+    status_index = int(t[4])
+    status_text = (
+        STATUS[status_index]
+        if 0 <= status_index < len(STATUS)
+        else f"STATUS_TIDAK_DIKENAL ({status_index})"
+    )
+    return {
+        "ID": int(t[0]),
+        "Customer": t[1],
+        "Merchant": singkat(t[2]),
+        "Jenis": "Redeem" if t[5] else "Earn",
+        "Poin": int(t[3]),
+        "Status": status_text,
+        "Reward": t[5] or "-",
+        "Waktu": waktu(t[6]),
+    }
 
 def alamat_valid(teks):
     if not Web3.is_address(teks):
@@ -407,10 +426,16 @@ if address:
 
 # Secure transaction preparation: UI role guard + contract remains final authority.
 ROLE_ACCESS = {
-    "setMerchant":"Admin", "approveEarn":"Admin", "rejectEarn":"Admin",
-    "addReward":"Admin", "updateReward":"Admin",
-    "registerCustomer":"Merchant", "earnPoint":"Merchant",
-    "redeemPoint":"Merchant", "redeemCatalogReward":"Merchant"
+    "setMerchant":"Admin", 
+    "approveEarn":"Admin", 
+    "rejectEarn":"Admin",
+    "addReward":"Admin", 
+    "updateReward":"Admin",
+    "registerCustomer":"Merchant", 
+    "earnPoint":"Merchant",
+    "redeemPoint":"Merchant", 
+    "redeemCatalogReward":"Merchant",
+    "approveRedeem": "Customer"
 }
 def siapkan(fn_name, label, *args):
     required_role = ROLE_ACCESS.get(fn_name)
@@ -429,6 +454,26 @@ def siapkan(fn_name, label, *args):
         "data":contract.encode_abi(fn_name,args=list(args))}
     st.session_state["last"] = None
 
+# =========================================================
+# PAGINATION DATA BLOCKCHAIN
+# =========================================================
+PAGE_SIZE = 10
+
+def ambil_reward_halaman(halaman, ukuran=PAGE_SIZE):
+    offset = halaman * ukuran
+    # Ambil satu data tambahan untuk mengetahui apakah halaman berikutnya ada.
+    hasil = contract.functions.getRewardsPaged(offset, ukuran + 1).call()
+    ada_berikutnya = len(hasil) > ukuran
+    hasil = hasil[:ukuran]
+    daftar = [{
+        "ID": int(r[0]),
+        "Nama Reward": r[1],
+        "Deskripsi": r[2],
+        "Harga Poin": int(r[3]),
+        "Aktif": bool(r[4])
+    } for r in hasil]
+    return daftar, ada_berikutnya
+
 # Pull live on-chain data
 try:
     jumlah_customer = int(contract.functions.getCustomerCount().call())
@@ -440,12 +485,28 @@ try:
         total_poin_beredar += int(cd[2])
         daftar_customer.append({"ID Customer":cd[0],"Nama":cd[1],"Wallet":cw,
             "Saldo Poin":int(cd[2]),"Merchant Pendaftar":singkat(cd[4])})
-    daftar_reward=[{"ID":int(r[0]),"Nama Reward":r[1],"Deskripsi":r[2],
-        "Harga Poin":int(r[3]),"Aktif":bool(r[4])} for r in contract.functions.getAllRewards().call()]
+
+    reward_page = max(0, int(st.session_state.get("reward_page", 0)))
+    daftar_reward, reward_has_next = ambil_reward_halaman(reward_page)
 except Exception as error:
-    st.error("Tidak dapat membaca data katalog/customer. Pastikan kontrak terbaru sudah di-deploy.")
+    st.error("Tidak dapat membaca data katalog/customer. Pastikan kontrak terbaru sudah di-deploy dan ABI sudah diperbarui.")
     st.exception(error); st.stop()
+
 reward_aktif=[r for r in daftar_reward if r["Aktif"]]
+
+# Navigasi halaman katalog ditaruh di sidebar agar berlaku konsisten
+# untuk Admin, Merchant, dan Customer.
+st.sidebar.markdown("### Halaman katalog reward")
+reward_prev_col, reward_next_col = st.sidebar.columns(2)
+with reward_prev_col:
+    if st.button("← Sebelumnya", key="reward_page_prev", disabled=(reward_page <= 0), use_container_width=True):
+        st.session_state["reward_page"] = max(0, reward_page - 1)
+        st.rerun()
+with reward_next_col:
+    if st.button("Berikutnya →", key="reward_page_next", disabled=(not reward_has_next), use_container_width=True):
+        st.session_state["reward_page"] = reward_page + 1
+        st.rerun()
+st.sidebar.caption(f"Halaman katalog: {reward_page + 1}")
 
 # =========================================================
 # NAVIGASI UTAMA — tepat di bawah judul aplikasi
@@ -525,6 +586,7 @@ elif selected == "Admin" and role == "Admin":
         if cc.button("Setujui",key=f"approve_{tx[0]}"): siapkan("approveEarn","Setujui transaksi "+str(tx[0]),int(tx[0]))
         if cd.button("Tolak",key=f"reject_{tx[0]}"): siapkan("rejectEarn","Tolak transaksi "+str(tx[0]),int(tx[0]))
     st.markdown("### Reward Catalog")
+    st.caption(f"Menampilkan reward pada halaman {reward_page + 1}. Gunakan navigasi katalog di sidebar untuk melihat halaman lainnya.")
     rleft,rright=st.columns(2)
     with rleft:
         with st.container(border=True):
@@ -609,6 +671,7 @@ elif selected == "Merchant" and role == "Merchant":
             else: st.info("Belum ada reward aktif.")
             st.caption("Saldo berlaku di semua merchant: poin dari Merchant A dapat ditukar di Merchant B.")
     st.markdown("### Reward Catalog")
+    st.caption(f"Halaman katalog {reward_page + 1}. Gunakan navigasi katalog di sidebar untuk melihat reward lainnya.")
     if reward_aktif:
         cols=st.columns(3)
         for i,r in enumerate(reward_aktif):
@@ -636,11 +699,144 @@ elif selected == "Customer" and role == "Customer":
                     else:
                         st.write("Pemilik: "+singkat(owner)); st.write("Reward: "+asset[4]); st.write("Ditukar di: "+singkat(asset[3])); st.caption("NFT tidak dapat dipindahtangankan.")
                 except Exception as e: st.error("NFT tidak ditemukan: "+alasan(e))
+        # -----------------------------------------------------
+    # PERSETUJUAN REDEEM OLEH CUSTOMER
+    # -----------------------------------------------------
+    st.markdown("### Persetujuan Redeem")
+    st.caption(
+        "Permintaan penukaran dari merchant harus disetujui oleh Anda. "
+        "Poin akan dipotong dan NFT dicetak setelah persetujuan berhasil."
+    )
+
+    pending_redeems = []
+
+    try:
+        total_history = int(
+            contract.functions.getTransactionCount().call()
+        )
+
+        scan_offset = 0
+
+        while scan_offset < total_history:
+            batch = contract.functions.getHistoryPaged(
+                own_id, scan_offset, PAGE_SIZE
+            ).call()
+
+            if not batch:
+                break
+
+            for tx in batch:
+                if int(tx[4]) == 4:
+                    pending_redeems.append(tx)
+
+            if len(batch) < PAGE_SIZE:
+                break
+
+            scan_offset += len(batch)
+
+    except Exception as error:
+        st.error(
+            "Gagal memuat permintaan redeem: " + alasan(error)
+        )
+
+    if pending_redeems:
+        for tx in pending_redeems:
+            tx_id = int(tx[0])
+            reward_name = tx[5] or "Reward"
+            redeem_points = int(tx[3])
+
+            with st.container(border=True):
+                info_col, action_col = st.columns([4, 1])
+
+                with info_col:
+                    st.markdown(f"**{reward_name}**")
+                    st.write(f"ID Transaksi: {tx_id}")
+                    st.write(
+                        f"Potongan: {redeem_points:,} poin".replace(",", ".")
+                    )
+                    st.caption(
+                        "Merchant: " + singkat(tx[2])
+                    )
+                    st.warning("Menunggu persetujuan Anda.")
+
+                with action_col:
+                    st.write("")
+
+                    if st.button(
+                        "Setujui Redeem",
+                        key=f"customer_approve_redeem_{tx_id}",
+                        use_container_width=True,
+                        disabled=not can_send
+                    ):
+                        siapkan(
+                            "approveRedeem",
+                            f"Setujui redeem {reward_name} (ID {tx_id})",
+                            tx_id
+                        )
+
+        if not can_send:
+            st.info(
+                "Hubungkan MetaMask ke jaringan Hardhat Local "
+                "untuk menyetujui permintaan redeem."
+            )
+
+    else:
+        st.info(
+            "Tidak ada permintaan redeem yang menunggu persetujuan."
+        )
+
+    # -----------------------------------------------------
+    # POINTS HISTORY
+    # -----------------------------------------------------
     st.markdown("### Points History")
-    history=contract.functions.getHistory(own_id).call()
-    if history: st.dataframe([baris_transaksi(t) for t in history],use_container_width=True,hide_index=True)
-    else: st.info("Belum ada riwayat transaksi.")
+    history_page_key = f"history_page_{own_id}"
+    history_page = max(0, int(st.session_state.get(history_page_key, 0)))
+    history_offset = history_page * PAGE_SIZE
+
+    # Ambil satu transaksi tambahan untuk mendeteksi halaman selanjutnya.
+    history_result = contract.functions.getHistoryPaged(
+        own_id, history_offset, PAGE_SIZE + 1
+    ).call()
+    history_has_next = len(history_result) > PAGE_SIZE
+    history = history_result[:PAGE_SIZE]
+
+    if history:
+        st.dataframe(
+            [baris_transaksi(t) for t in history],
+            use_container_width=True,
+            hide_index=True
+        )
+        history_prev_col, history_info_col, history_next_col = st.columns([1, 2, 1])
+        with history_prev_col:
+            if st.button(
+                "← Sebelumnya",
+                key=f"{history_page_key}_prev",
+                disabled=(history_page <= 0),
+                use_container_width=True
+            ):
+                st.session_state[history_page_key] = max(0, history_page - 1)
+                st.rerun()
+        with history_info_col:
+            st.markdown(
+                f"<div style='text-align:center;padding-top:8px'>Halaman {history_page + 1}</div>",
+                unsafe_allow_html=True
+            )
+        with history_next_col:
+            if st.button(
+                "Berikutnya →",
+                key=f"{history_page_key}_next",
+                disabled=(not history_has_next),
+                use_container_width=True
+            ):
+                st.session_state[history_page_key] = history_page + 1
+                st.rerun()
+    else:
+        st.info("Belum ada riwayat transaksi pada halaman ini.")
+        if history_page > 0 and st.button("← Kembali ke halaman sebelumnya", key=f"{history_page_key}_empty_prev"):
+            st.session_state[history_page_key] = history_page - 1
+            st.rerun()
     st.markdown("### Reward Catalog")
+    st.caption(f"Halaman katalog {reward_page + 1}. Gunakan navigasi katalog di sidebar untuk melihat reward lainnya.")
     if reward_aktif:
         cols=st.columns(3)
         for i,r in enumerate(reward_aktif):
@@ -671,7 +867,7 @@ with st.container():
                     receipt=w3.eth.wait_for_transaction_receipt(result["hash"],timeout=30)
                     if receipt["status"]==1:
                         msg=pending["label"]+" berhasil."
-                        if pending["fn"] in ("redeemPoint","redeemCatalogReward"):
+                        if pending["fn"] == "approveRedeem":
                             logs=contract.events.RewardMinted().process_receipt(receipt,errors=DISCARD)
                             if logs: msg+=f" NFT Token ID {logs[0]['args']['tokenId']} dicetak."
                         st.session_state["last"]={"ok":True,"msg":msg,"hash":result["hash"]}
