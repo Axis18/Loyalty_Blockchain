@@ -12,16 +12,29 @@ from web3.logs import DISCARD
 from dotenv import load_dotenv
 
 load_dotenv()
+
+def get_setting(name, default=""):
+    """Ambil konfigurasi dari Streamlit Secrets (Cloud), lalu .env (lokal)."""
+    try:
+        value = st.secrets.get(name, None)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    except Exception:
+        # st.secrets bisa kosong saat aplikasi dijalankan secara lokal.
+        pass
+    return os.getenv(name, default).strip() if isinstance(os.getenv(name, default), str) else default
+
 # =========================================================
 # KONFIGURASI
 # =========================================================
 
-RPC_URL = "http://127.0.0.1:8545"
+RPC_URL = get_setting("SEPOLIA_RPC_URL")
+EXPECTED_CHAIN_ID = 11155111
+NETWORK_NAME = "Sepolia"
 
-# Alamat kontrak hasil deploy (bisa diganti dari sidebar tanpa edit kode)
-DEFAULT_CONTRACT = os.getenv(
+DEFAULT_CONTRACT = get_setting(
     "LOYALTY_CONTRACT",
-    "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+    "0x59f4BDf73eeE074c82b2294Ce22Ba9008d158d50",
 )
 
 # ABI dibaca dari hasil "npx hardhat compile"
@@ -46,6 +59,10 @@ st.set_page_config(
     page_icon="🛍️",
     layout="wide",
 )
+
+if not RPC_URL:
+    st.error("SEPOLIA_RPC_URL belum diatur. Tambahkan ke file .env (lokal) atau Streamlit Secrets (Cloud).")
+    st.stop()
 
 
 
@@ -179,8 +196,8 @@ wallet_component = components.component(
 
 TX_HTML = """
 <div>
-  <p id="tx-status">Menyiapkan transaksi...</p>
-  <button id="tx-send" type="button">Kirim ulang ke MetaMask</button>
+  <p id="tx-status">Transaksi siap. Tekan tombol untuk membuka MetaMask.</p>
+  <button id="tx-send" type="button">Kirim ke MetaMask</button>
 </div>
 """
 
@@ -190,9 +207,6 @@ export default function(component) {
 
     const status = parentElement.querySelector("#tx-status");
     const button = parentElement.querySelector("#tx-send");
-
-    // Mencegah transaksi yang sama terkirim dua kali
-    window.__loyaltySent = window.__loyaltySent || {};
 
     if (!data || !data.id) {
         status.textContent = "";
@@ -210,6 +224,7 @@ export default function(component) {
             return;
         }
 
+        if (button.disabled) return;
         button.disabled = true;
         status.textContent = "Menunggu persetujuan transaksi di MetaMask...";
 
@@ -240,11 +255,6 @@ export default function(component) {
     }
 
     button.addEventListener("click", send);
-
-    if (!window.__loyaltySent[data.id]) {
-        window.__loyaltySent[data.id] = true;
-        send();
-    }
 
     return () => {
         button.removeEventListener("click", send);
@@ -377,11 +387,17 @@ def alamat_valid(teks):
 # STATUS BLOCKCHAIN DAN KONTRAK
 # =========================================================
 w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout":5}))
-st.markdown('<div class="brand">Loyalty Point Blockchain</div><div class="subbrand">Sistem loyalitas berbasis blockchain · Hardhat + MetaMask</div>', unsafe_allow_html=True)
+st.markdown('<div class="brand">Loyalty Point Blockchain</div><div class="subbrand">Sistem loyalitas berbasis blockchain · Sepolia + MetaMask</div>', unsafe_allow_html=True)
 if not w3.is_connected():
-    st.error("Hardhat RPC tidak dapat diakses. Jalankan `npx hardhat node`.")
+    st.error("RPC Sepolia tidak dapat diakses. Periksa SEPOLIA_RPC_URL pada .env atau Streamlit Secrets.")
     st.stop()
 rpc_chain_id = w3.eth.chain_id
+if rpc_chain_id != EXPECTED_CHAIN_ID:
+    st.error(
+        f"RPC yang digunakan bukan Sepolia. Chain ID terdeteksi: {rpc_chain_id}; "
+        f"seharusnya {EXPECTED_CHAIN_ID}."
+    )
+    st.stop()
 contract_text = st.sidebar.text_input("Alamat kontrak LoyaltyPoint", value=DEFAULT_CONTRACT)
 manual_text = st.sidebar.text_input("Alamat wallet (mode baca saja)", value="")
 if not ARTIFACT.exists():
@@ -440,7 +456,7 @@ ROLE_ACCESS = {
 def siapkan(fn_name, label, *args):
     required_role = ROLE_ACCESS.get(fn_name)
     if not address or not can_send:
-        st.error("Hubungkan MetaMask dengan jaringan Hardhat Local untuk mengirim transaksi."); return
+        st.error("Hubungkan MetaMask ke jaringan Sepolia (Chain ID 11155111) untuk mengirim transaksi."); return
     if required_role and role != required_role:
         st.error(f"Akses ditolak. Fungsi ini hanya tersedia untuk peran {required_role}."); return
     try:
@@ -545,7 +561,7 @@ if selected == "Beranda":
     if address and can_send:
         st.success(f"Wallet aktif · {singkat(address)} · {role}")
     elif address:
-        st.warning("Wallet terhubung, tetapi jaringan MetaMask berbeda dari RPC. Pilih Hardhat Local.")
+        st.warning("Wallet terhubung, tetapi jaringan MetaMask bukan Sepolia. Ganti jaringan MetaMask ke Sepolia.")
     else:
         st.info("Hubungkan MetaMask untuk membuka halaman sesuai peran wallet.")
     if role == "Guest":
@@ -776,7 +792,7 @@ elif selected == "Customer" and role == "Customer":
 
         if not can_send:
             st.info(
-                "Hubungkan MetaMask ke jaringan Hardhat Local "
+                "Hubungkan MetaMask ke jaringan Sepolia "
                 "untuk menyetujui permintaan redeem."
             )
 
@@ -888,7 +904,7 @@ with st.container(border=True):
     net1.metric("Chain ID", rpc_chain_id)
     net2.metric("Block terbaru", w3.eth.block_number)
     net3.metric("Peran terdeteksi", role)
-    st.caption("RPC: 127.0.0.1:8545 · Kontrak: " + singkat(contract_address))
+    st.caption(f"Jaringan: {NETWORK_NAME} · Chain ID: {rpc_chain_id} · Kontrak: " + singkat(contract_address))
     if address:
         st.caption("Wallet: " + address + (" · Jaringan sesuai RPC" if can_send else " · Jaringan tidak sesuai RPC"))
     else:
